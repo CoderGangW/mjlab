@@ -12,6 +12,7 @@ import tyro
 
 from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
 from mjlab.rl import MjlabOnPolicyRunner, RslRlBaseRunnerCfg, RslRlVecEnvWrapper
+from mjlab.rl.split_env import SplitVecEnv
 from mjlab.scripts._cli import maybe_print_top_level_help
 from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.tasks.tracking.mdp import MotionCommandCfg
@@ -105,9 +106,20 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
   if rank == 0:
     print(f"[INFO] Logging experiment in directory: {log_dir}")
 
-  env = ManagerBasedRlEnv(
-    cfg=cfg.env, device=device, render_mode="rgb_array" if cfg.video else None
-  )
+  # With MJLAB_ENV_WORKERS above one, that many processes step the environments, a
+  # share each, and the trainer sees one environment (see SplitVecEnv).
+  workers = int(os.environ.get("MJLAB_ENV_WORKERS", "1"))
+  if workers > 1:
+    if cfg.video:
+      raise ValueError(
+        "Worker processes record no videos. Unset MJLAB_ENV_WORKERS or leave out "
+        "--video."
+      )
+    env = SplitVecEnv(cfg.env, device, workers, cfg.agent.clip_actions)
+  else:
+    env = ManagerBasedRlEnv(
+      cfg=cfg.env, device=device, render_mode="rgb_array" if cfg.video else None
+    )
 
   log_root_path = log_dir.parent  # Go up from specific run dir to experiment dir.
 
@@ -143,7 +155,8 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
     )
     print("[INFO] Recording videos during training.")
 
-  env = RslRlVecEnvWrapper(env, clip_actions=cfg.agent.clip_actions)
+  if isinstance(env, ManagerBasedRlEnv):
+    env = RslRlVecEnvWrapper(env, clip_actions=cfg.agent.clip_actions)
 
   agent_cfg = asdict(cfg.agent)
   env_cfg = asdict(cfg.env)
@@ -162,7 +175,20 @@ def run_train(task_id: str, cfg: TrainConfig, log_dir: Path) -> None:
     dump_yaml(log_dir / "params" / "env.yaml", env_cfg)
     dump_yaml(log_dir / "params" / "agent.yaml", agent_cfg)
 
-  runner = runner_cls(env, agent_cfg, str(log_dir), device, **runner_kwargs)
+  # The policy and its training may use another device than the environment, such as
+  # "mps".
+  rl_device = os.environ.get("MJLAB_RL_DEVICE", device)
+  runner = runner_cls(env, agent_cfg, str(log_dir), rl_device, **runner_kwargs)
+  # With MJLAB_WORKERS_ACT=1 the workers choose the actions and take the steps of an
+  # iteration without waiting for the trainer or for each other (see act_ahead).
+  if os.environ.get("MJLAB_WORKERS_ACT", "0") == "1":
+    if not isinstance(env, SplitVecEnv):
+      raise ValueError("MJLAB_WORKERS_ACT needs MJLAB_ENV_WORKERS above one.")
+    env.act_ahead(runner.alg)
+  # rsl_rl averages what the environment logs on the device of its logger, one value of
+  # one step at a time. The values are on the device of the environment, and moving them
+  # to "mps" takes about a second in every iteration.
+  runner.logger.device = device
 
   add_wandb_tags(cfg.agent.wandb_tags)
   runner.add_git_repo_to_log(__file__)
@@ -196,7 +222,10 @@ def launch_training(task_id: str, args: TrainConfig | None = None):
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
   else:
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, selected_gpus))
-  os.environ["MUJOCO_GL"] = "egl"
+  # Only Linux has EGL. Elsewhere mujoco rejects the value when it is imported, which
+  # a process that this one starts would do with the variable set.
+  if sys.platform.startswith("linux"):
+    os.environ["MUJOCO_GL"] = "egl"
 
   if num_gpus <= 1:
     # CPU or single GPU: run directly without torchrunx.

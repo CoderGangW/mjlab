@@ -755,8 +755,8 @@ class RayCastSensor(Sensor[RayCastData]):
     assert self._ray_geomid is not None
     assert self._ray_normal is not None
     rays(
-      m=self._model.struct,  # type: ignore[attr-defined]
-      d=self._data.struct,  # type: ignore[attr-defined]
+      m=self._model.host_struct,  # type: ignore[attr-defined]
+      d=self._data.host_struct,  # type: ignore[attr-defined]
       pnt=self._ray_pnt,  # pyright: ignore[reportArgumentType]
       vec=self._ray_vec,  # pyright: ignore[reportArgumentType]
       geomgroup=self._geomgroup,  # pyright: ignore[reportArgumentType]
