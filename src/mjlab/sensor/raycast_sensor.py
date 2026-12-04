@@ -767,8 +767,8 @@ class RayCastSensor(Sensor[RayCastData]):
     assert self._ray_geomid is not None
     assert self._ray_normal is not None
     rays(
-      m=self._model.struct,  # ty: ignore[missing-attribute]
-      d=self._data.struct,  # ty: ignore[missing-attribute]
+      m=self._model.host_struct,  # ty: ignore[missing-attribute]
+      d=self._data.host_struct,  # ty: ignore[missing-attribute]
       pnt=self._ray_pnt,  # ty: ignore[invalid-argument-type]
       vec=self._ray_vec,  # ty: ignore[invalid-argument-type]
       geomgroup=self._geomgroup,

@@ -4,12 +4,57 @@ Provides automatic wrapping of Warp arrays as PyTorch-compatible objects while
 preserving shared memory and CUDA graph compatibility.
 """
 
+import copy
+import dataclasses
 from typing import Any, Dict, Generic, Optional, Tuple, TypeVar
 
 import torch
 import warp as wp
 
 T = TypeVar("T")
+
+
+def is_metal(device: Any) -> bool:
+  """Whether a Warp device is an Apple GPU, which shares its memory with the CPU."""
+  return getattr(device, "is_metal", False)
+
+
+def host_view(obj: Any) -> Any:
+  """Return ``obj`` with its arrays on a Metal device as CPU arrays over the same memory.
+
+  Warp kernels on the CPU can then read and write the simulation arrays in place,
+  which runs features that Warp only has on the CPU, such as BVH queries, on a
+  simulation that runs on the Apple GPU. Dataclasses, tuples and lists are copied
+  with their arrays replaced; replacing an array of ``obj`` later does not reach
+  the view.
+  """
+  if isinstance(obj, wp.array):
+    if not is_metal(obj.device):
+      return obj
+    if not obj.ptr:
+      return wp.empty(shape=obj.shape, dtype=obj.dtype, device="cpu")
+    host = wp.array(
+      ptr=obj.ptr,
+      dtype=obj.dtype,
+      shape=obj.shape,
+      strides=obj.strides,
+      capacity=obj.capacity,
+      device="cpu",
+      copy=False,
+    )
+    # The view does not own the memory, so it keeps the owner alive.
+    host._metal_array = obj
+    if hasattr(obj, "_is_batched"):
+      host._is_batched = obj._is_batched
+    return host
+  if type(obj) in (tuple, list):
+    return type(obj)(host_view(x) for x in obj)
+  if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+    view = copy.copy(obj)
+    for name, value in vars(obj).items():
+      object.__setattr__(view, name, host_view(value))
+    return view
+  return obj
 
 
 class TorchArray:
@@ -37,7 +82,7 @@ class TorchArray:
       new_shape = (nworld,) + self._tensor.shape[1:]
       self._tensor = self._tensor.expand(new_shape)
 
-    self._is_cuda = not wp_array.device.is_cpu
+    self._is_cuda = wp_array.device.is_cuda
     self._torch_stream = self._setup_stream()
 
   def _setup_stream(self) -> Optional[torch.cuda.Stream]:
@@ -237,6 +282,16 @@ class WarpBridge(Generic[T]):
   def struct(self) -> T:
     """Access the underlying wrapped struct."""
     return self._struct
+
+  @property
+  def host_struct(self) -> T:
+    """The wrapped struct for Warp kernels that run on the CPU, see ``host_view()``.
+
+    This is the struct itself unless the simulation runs on a Metal device.
+    """
+    if "host_struct" not in self._wrapped_cache:
+      self._wrapped_cache["host_struct"] = host_view(self._struct)
+    return self._wrapped_cache["host_struct"]
 
   def clear_cache(self) -> None:
     """Clear the wrapped cache to force re-wrapping of arrays.

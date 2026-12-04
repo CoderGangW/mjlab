@@ -14,7 +14,7 @@ import warp as wp
 
 from mjlab.entity.variants import VARIANT_DEPENDENT_FIELDS, build_variant_model
 from mjlab.sim.randomization import expand_model_fields
-from mjlab.sim.sim_data import TorchArray, WarpBridge
+from mjlab.sim.sim_data import TorchArray, WarpBridge, is_metal
 from mjlab.utils.nan_guard import NanGuard, NanGuardCfg
 from mjlab.utils.spec import compile_spec
 
@@ -184,6 +184,12 @@ class SimulationCfg:
   If None, use the MuJoCo Warp default."""
   ls_parallel: bool | None = None
   """Deprecated and ignored. Parallel linesearch was removed in MuJoCo Warp 3.10."""
+  warp_device: str | None = None
+  """Warp device that runs the simulation, such as ``"metal"`` for an Apple GPU.
+
+  If None, the simulation runs on the device of the torch tensors. A Metal device
+  shares its memory with the CPU, so the tensors of a simulation on it are CPU
+  tensors: pass ``device="cpu"`` to the environment."""
   mujoco: MujocoCfg = field(default_factory=MujocoCfg)
   nan_guard: NanGuardCfg = field(default_factory=NanGuardCfg)
 
@@ -243,7 +249,7 @@ class Simulation:
   ):
     self.cfg = cfg
     self.device = device
-    self.wp_device = wp.get_device(self.device)
+    self.wp_device = wp.get_device(cfg.warp_device or self.device)
     self.num_envs = num_envs
     self._default_model_fields: dict[str, torch.Tensor] = {}
     # Fields whose DR baseline is per-world (DR's `_select_default_values`
@@ -346,6 +352,22 @@ class Simulation:
       njmax=self.cfg.njmax,
     )
 
+    if is_metal(self.wp_device) and self.cfg.graph_conditional is None:
+      # The solver's early exit reads a flag on the host in every iteration, which
+      # a graph on a Metal device cannot record. A fixed number of iterations,
+      # which skip the converged worlds, needs no such read.
+      self._wp_model.opt.graph_conditional = False
+
+    if is_metal(self.wp_device) and self._mj_model.nv > 32:
+      # The threads of a block share the elements of each step of a factorization,
+      # and a larger matrix has enough of them for a block of twice the threads.
+      # ponytail: one threshold from two robots, of 20 and 35 degrees of freedom;
+      # measure per robot if it matters.
+      block_dim = self._wp_model.block_dim
+      block_dim.cholesky_factorize = 64
+      block_dim.cholesky_factorize_solve = 64
+      block_dim.update_gradient_cholesky = 64
+
     self._reset_mask_wp = wp.zeros(self.num_envs, dtype=bool)
     self._reset_mask = TorchArray(self._reset_mask_wp)
 
@@ -388,7 +410,9 @@ class Simulation:
         with wp.ScopedCapture() as capture:
           mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
         self.reset_graph = capture.graph
-        if self._sensor_context is not None:
+        # The sensing kernels of a simulation on a Metal device run on the CPU, where
+        # sense() calls them directly.
+        if self._sensor_context is not None and not is_metal(self.wp_device):
           with wp.ScopedCapture() as capture:
             self._sense_kernel()
           self.sense_graph = capture.graph
@@ -492,6 +516,7 @@ class Simulation:
     """
     with wp.ScopedDevice(self.wp_device):
       mjwarp.set_const(self._wp_model, self._wp_data, groups=groups)
+      self._settle()
 
   def forward(self) -> None:
     with wp.ScopedDevice(self.wp_device):
@@ -499,6 +524,7 @@ class Simulation:
         wp.capture_launch(self.forward_graph)
       else:
         mjwarp.forward(self.wp_model, self.wp_data)
+      self._settle()
     self._notify_data_changed()
 
   def step(self) -> None:
@@ -508,6 +534,9 @@ class Simulation:
           wp.capture_launch(self.step_graph)
         else:
           mjwarp.step(self.wp_model, self.wp_data)
+        self._settle()
+    if is_metal(self.wp_device):
+      self._warn_overflow()
     self._notify_data_changed()
 
   def reset(self, env_ids: torch.Tensor | None = None) -> None:
@@ -522,6 +551,7 @@ class Simulation:
         wp.capture_launch(self.reset_graph)
       else:
         mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
+      self._settle()
     self._notify_data_changed()
 
   def add_data_listener(self, fn: Callable[[], None]) -> None:
@@ -550,7 +580,9 @@ class Simulation:
     ctx = self._sensor_context
     ctx.prepare()
 
-    with wp.ScopedDevice(self.wp_device):
+    # The sensing kernels run on the device of the sensors, which is the CPU when the
+    # simulation runs on a Metal device.
+    with wp.ScopedDevice(ctx.wp_device):
       if self.use_cuda_graph and self.sense_graph is not None:
         wp.capture_launch(self.sense_graph)
       else:
@@ -560,9 +592,49 @@ class Simulation:
 
   # Private methods.
 
+  def _settle(self) -> None:
+    """Wait for queued kernels, so that torch sees their results in the shared arrays.
+
+    Launches on a Metal device return before the GPU has run them, and torch, which
+    reads and writes the same memory from the CPU, cannot know that.
+    """
+    if is_metal(self.wp_device):
+      wp.synchronize_device(self.wp_device)
+
   def _notify_data_changed(self) -> None:
     for fn in self._data_listeners:
       fn()
+
+  def _warn_overflow(self) -> None:
+    """Report constraints and contacts beyond the limits of the simulation.
+
+    MuJoCo Warp prints these messages from a kernel, and a kernel on a Metal device
+    cannot print: a simulation that drops constraints would look like any other.
+    """
+    nefc = int(self.data.nefc.max())
+    if nefc > self._wp_data.njmax:
+      warnings.warn(f"nefc overflow - please increase njmax to {nefc}", stacklevel=2)
+    naconmax = self._wp_data.naconmax
+    pairs = int(self.data.ncollision[0])
+    for phase, count in (
+      ("broadphase", pairs),
+      ("narrowphase", int(self.data.nacon[0])),
+    ):
+      if count > naconmax:
+        nconmax = -(-count // self.num_envs)
+        warnings.warn(
+          f"{phase} overflow - please increase nconmax to {nconmax} or naconmax to "
+          f"{count}",
+          stacklevel=2,
+        )
+    # How many pairs the convex collision kernels took is gone with the step, but each
+    # takes one pair of the broadphase at most: with room for all of them, none is lost.
+    pairs = min(pairs, naconmax)
+    if pairs > self._wp_data.naccdmax:
+      nccdmax = -(-pairs // self.num_envs)
+      warnings.warn(
+        f"CCD overflow possible - please increase nccdmax to {nccdmax}", stacklevel=2
+      )
 
   def _sense_kernel(self) -> None:
     """GPU kernel sequence for sensing (captured in sense_graph)."""
@@ -570,10 +642,12 @@ class Simulation:
     ctx = self._sensor_context
     rc = ctx.render_context
 
-    mjwarp.refit_bvh(self.wp_model, self.wp_data, rc)
+    model = self._model_bridge.host_struct
+    data = self._data_bridge.host_struct
+    mjwarp.refit_bvh(model, data, rc)
 
     if ctx.has_cameras:
-      mjwarp.render(self.wp_model, self.wp_data, rc)
+      mjwarp.render(model, data, rc)
       ctx.unpack_rgb()
 
     for sensor in ctx.raycast_sensors:
@@ -581,6 +655,10 @@ class Simulation:
 
   def _can_capture_graphs(self) -> bool:
     """Whether Warp can capture graphs on this device."""
+    if is_metal(self.wp_device):
+      # Warp records the kernels of a step and replays them. The solver's early exit,
+      # if the configuration asks for it, makes the step run directly instead.
+      return not self._wp_model.opt.graph_conditional
     if not self.wp_device.is_cuda:
       return True  # Warp captures and replays on CPU too.
 
